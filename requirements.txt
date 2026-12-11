@@ -3,12 +3,10 @@ boto3==1.43.2
 botocore==1.43.2
 isaac-s3-reader @ git+https://github.com/isaac-srl/AWS_manager.git@v2.0.0#subdirectory=s3-data-reader
 jmespath==1.1.0
-matplotlib
 numpy>=2.0
 pandas
 pydantic==2.13.3
 pydantic_core==2.46.3
-pymongo>=4.0,<5.0
 python-dateutil==2.9.0.post0
 python-dotenv==1.2.2
 s3transfer==0.17.0

@@ -1,8 +1,8 @@
 {
   "paths": {
     "output_dir": "S:\\08_MAINTENANCE AND RELIABILITY\\07_PROGETTI\\00_DATA STRATEGY",
-    "jsonl_filename": "greenlight_records_{plant}.jsonl",
-    "log_file": "greenlight_checker.log",
+    "jsonl_filename": "data_quality_records_{plant}.jsonl",
+    "log_file": "data_quality_checks.log",
     "range_fisici": "range_fisici.json",
     "env_file": ".env"
   },

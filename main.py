@@ -1,5 +1,4 @@
-from greenlight_checker import analyze, log
-from config import CONFIG
+from data_quality_checks import analyze, log, CONFIG
 
 import time
 import pandas as pd
