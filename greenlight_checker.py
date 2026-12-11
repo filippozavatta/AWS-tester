@@ -1,11 +1,11 @@
-from datetime import datetime, timedelta
+from datetime import datetime
 from isaac_s3_reader import S3Reader
 from dotenv import load_dotenv
 import os
-from time import time
 import numpy as np
 import json
 import logging
+import math
 from config import CONFIG, path
 
 
@@ -35,11 +35,10 @@ log = logging.getLogger(__name__)
 def append_jsonl(path, record):
     with open(path, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
-        fh.flush()
 
-N_MACHINES = 15
-FS = 100
-FS_TOLERANCE = 0.01
+FS = CONFIG["analysis"]["fs"]                       # frequenza di campionamento attesa [Hz]
+GAP_TOLERANCE_MS = CONFIG["analysis"]["gap_tolerance_ms"]              # scarto ammesso di un gap da 1/FS [ms]
+MAX_ANOMALOUS_GAPS_PCT = CONFIG["analysis"]["max_anomalous_gaps_pct"]  # quota massima di gap anomali [%]
 
 with open(path("range_fisici"), encoding="utf-8") as fh:
     range_fisici = json.load(fh)
@@ -57,6 +56,93 @@ def unpack_sensors(group):
 def counts_to_dict(values, counts, fmt=lambda v: str(int(v))):
     """np.unique_counts -> dict serializzabile in JSON (chiavi str, valori int)"""
     return {fmt(v): int(c) for v, c in zip(values, counts)}
+
+
+class OutOfRange:
+    """Aggrega i valori fuori range (o NaN) per chiave: nel log va un riepilogo, non una riga per campione."""
+
+    def __init__(self):
+        self.stats = {}
+
+    def check(self, key, value, lo, hi, t):
+        """True se il valore e' NaN o fuori [lo, hi]. None (campo non inviato dal PLC) e campi senza range sono ignorati."""
+        if lo is None and hi is None:
+            return False
+        if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+
+        if math.isnan(value):
+            kind = "NaN"
+        elif lo is not None and value < lo:
+            kind = f"sotto il minimo ammesso ({lo})"
+        elif hi is not None and value > hi:
+            kind = f"sopra il massimo ammesso ({hi})"
+        else:
+            return False
+
+        s = self.stats.get((key, kind))
+        if s is None:
+            s = self.stats[(key, kind)] = {"n": 0, "min": value, "max": value, "first": t, "last": t}
+        s["n"] += 1
+        s["min"], s["max"] = min(s["min"], value), max(s["max"], value)
+        s["first"], s["last"] = min(s["first"], t), max(s["last"], t)
+        return True
+
+    def log_summary(self, table):
+        for (key, kind), s in self.stats.items():
+            observed = "" if kind == "NaN" else f", osservati da {s['min']} a {s['max']}"
+            log.info(f"[{table}] {key}: {s['n']} valori {kind}{observed} (tra {s['first']} e {s['last']})")
+
+
+def check_timestamps(times, label, rec):
+    """Controlla che i timestamp siano spaziati di 1/FS: numero di campioni corretto e
+    al massimo MAX_ANOMALOUS_GAPS_PCT % di gap fuori da 1/FS +- GAP_TOLERANCE_MS.
+    Scrive i risultati in rec e ritorna True se il controllo e' superato."""
+
+    gaps = np.array([d.total_seconds() for d in np.diff(times)])
+    expected = round((times[-1] - times[0]).total_seconds() * FS) if len(times) >= 2 else 0
+
+    values, counts = np.unique_counts(np.round(gaps, 6))
+    rec['time_gaps_ms'] = counts_to_dict(values, counts, fmt=lambda v: f"{v*1000:.3f}")
+    for value, count in zip(values, counts):
+        log.info(f"Gap temporale {label} di {value * 1000:.3f} ms: {count} occorrenze")
+
+    anomalous = np.abs(gaps - 1/FS) > GAP_TOLERANCE_MS / 1000
+    n_anomalous = int(anomalous.sum())
+    pct_anomalous = 100 * n_anomalous / len(gaps) if len(gaps) > 0 else None
+
+    max_logged = 10
+    for i in np.flatnonzero(anomalous)[:max_logged]:
+        log.info(f"[{times[i+1]}] Gap temporale {label} anomalo: {gaps[i]*1000:.3f} ms "
+                 f"(atteso {1000/FS:.3f} ± {GAP_TOLERANCE_MS} ms)")
+    if n_anomalous > max_logged:
+        log.info(f"... e altri {n_anomalous - max_logged} gap temporali {label} anomali")
+
+    rec['media_hz'] = float(1/np.mean(gaps)) if len(gaps) > 0 else None
+    rec['n_timestamps'] = len(gaps)
+    rec['n_timestamps_expected'] = expected
+    rec['n_gaps_anomalous'] = n_anomalous
+    rec['pct_gaps_anomalous'] = pct_anomalous
+
+    if len(gaps) == 0:
+        log.info(f"Dati insufficienti per il controllo dei timestamp {label} ({len(times)} righe). "
+                 f"Controllo NON superato ❌")
+        passed = False
+    elif len(gaps) != expected:
+        log.info(f"Numero di timestamp {label} non corretto: {len(gaps)} rilevati, {expected} attesi. "
+                 f"Controllo NON superato ❌")
+        passed = False
+    elif pct_anomalous > MAX_ANOMALOUS_GAPS_PCT:
+        log.info(f"Troppi gap temporali {label} anomali: {n_anomalous} su {len(gaps)} ({pct_anomalous:.3f}%, "
+                 f"massimo {MAX_ANOMALOUS_GAPS_PCT}%). Controllo NON superato ❌")
+        passed = False
+    else:
+        log.info(f"Timestamp {label} regolari: {n_anomalous} gap anomali su {len(gaps)} ({pct_anomalous:.3f}%, "
+                 f"massimo {MAX_ANOMALOUS_GAPS_PCT}%). Controllo superato ✅")
+        passed = True
+
+    rec['check_timestamp'] = passed
+    return passed
 
 
 def analyze(start_time_input,end_time_input,plant):
@@ -86,18 +172,6 @@ def analyze(start_time_input,end_time_input,plant):
         to_dt=to_dt,
     )
 
-    errors = reader.read_errors(
-        building_id=plant,
-        from_dt=from_dt,
-        to_dt=to_dt,
-    )
-
-    warnings = reader.read_warnings(
-        building_id=plant,
-        from_dt=from_dt,
-        to_dt=to_dt,
-    )
-
     batteries = reader.read_batteries(
         building_id=plant,
         from_dt=from_dt,
@@ -120,11 +194,11 @@ def analyze(start_time_input,end_time_input,plant):
     machines_ranges = range_fisici.get("diagnostic_machines")
 
     log.info("===== Controlli tabella MACHINES =====")
-    out = False
     counter = []
     datetimes_machine_0 = []
 
     n_values = 0
+    oor_machines = OutOfRange()
 
     for m in machines:
         counter.append(m.counter)
@@ -135,21 +209,14 @@ def analyze(start_time_input,end_time_input,plant):
 
         for field, value in m:
 
-            if not isinstance(value, (int, float)) or isinstance(value, bool):
-                continue
-
             lo = machines_ranges.get(field + "_min")
             hi = machines_ranges.get(field + "_max")
 
-            if lo is not None and value < lo:
-                log.info(f"[{m.plc_time}] [machine {m.machine}] Valore fuori range fisico: {field} = {value} (minimo ammesso {lo})")
+            if oor_machines.check(f"machine {m.machine} {field}", value, lo, hi, m.plc_time):
                 not_passed = True
                 n_values += 1
 
-            if hi is not None and value > hi:
-                log.info(f"[{m.plc_time}] [machine {m.machine}] Valore fuori range fisico: {field} = {value} (massimo ammesso {hi})")
-                not_passed = True
-                n_values += 1
+    oor_machines.log_summary("machines")
 
     record['machines']['rows'] = len(machines)
     record['machines']['data_from'], record['machines']['data_to'] = (machines[0].plc_time.isoformat(), machines[-1].plc_time.isoformat()) if machines else (None, None)
@@ -169,7 +236,12 @@ def analyze(start_time_input,end_time_input,plant):
     for value, count in zip(gaps_count_values.values, gaps_count_values.counts):
         log.info(f"Gap counter = {value}: {count} occorrenze")
 
-    if not np.all(gaps_counter == 1):
+    if len(gaps_counter) == 0:
+        log.info(f"Dati insufficienti per il controllo del counter delle macchine ({len(machines)} righe). "
+                 f"Controllo NON superato \u274c")
+        not_passed = True
+        record['machines']['check_counter'] = False
+    elif not np.all(gaps_counter == 1):
         log.info("Rilevati buchi nel counter delle macchine. Controllo NON superato \u274c")
         for i, gap in enumerate(gaps_counter):
             if gap != 1:
@@ -182,58 +254,9 @@ def analyze(start_time_input,end_time_input,plant):
         log.info("Nessun buco nel counter delle macchine. Controllo superato \u2705")
         record['machines']['check_counter'] = True
 
-        # fs th VS fs reale (timestamps)
-
-    gaps_time = np.array([d.total_seconds() for d in np.diff(datetimes_machine_0)])
-
-    ideal_count = round((datetimes_machine_0[-1] - datetimes_machine_0[0]).total_seconds()*FS)
-
-    gaps_count_values = np.unique_counts(np.round(gaps_time, 6))
-
-    record['machines']['time_gaps_ms'] = counts_to_dict(
-        gaps_count_values.values, gaps_count_values.counts, fmt=lambda v: f"{v*1000:.3f}"
-    )
-
-    for value, count in zip(gaps_count_values.values, gaps_count_values.counts):
-        log.info(f"Gap temporale di {value * 1000:.3f} ms: {count} occorrenze")
-
-    for i, gap in enumerate(gaps_time):
-        if abs(gap - 1/FS) > 1e-6:
-            log.info(f"[{datetimes_machine_0[i+1]}] Gap temporale anomalo: {gap*1000:.3f} ms "
-                     f"(atteso {1000/FS:.3f} ms)")
-
-    if np.allclose(gaps_time, 1/FS, atol=1e-6):
-        log.info("Timestamp delle macchine perfettamente regolari. Controllo superato \u2705")
-        out = True
-
-    media_hz = 1/np.mean(gaps_time)
-
-    record['machines']['media_hz'] = float(media_hz)
-    record['machines']['n_timestamps'] = len(gaps_time)
-    record['machines']['n_timestamps_expected'] = ideal_count
-    record['machines']['check_timestamp'] = out
-
-    if len(gaps_time) == ideal_count and not out:
-
-        if abs(media_hz - FS) < FS_TOLERANCE:
-
-            log.info(f"Frequenza di campionamento media: {media_hz:.4f} Hz, numero di timestamp corretto. "
-                     f"Controllo superato: {FS-FS_TOLERANCE} < {media_hz:.4f} < {FS+FS_TOLERANCE} \u2705")
-            record['machines']['check_timestamp'] = True
-
-        else:
-
-            log.info(f"Frequenza di campionamento media fuori tolleranza: {media_hz:.4f} Hz "
-                     f"(attesa {FS} \u00b1 {FS_TOLERANCE} Hz). Controllo NON superato \u274c")
-            not_passed = True
-            record['machines']['check_timestamp'] = False
-
-    elif not out:
-
-        log.info(f"Numero di timestamp non corretto: {len(gaps_time)} rilevati, {ideal_count} attesi. "
-                 f"Controllo NON superato \u274c")
+    # timestamps (machine 0)
+    if not check_timestamps(datetimes_machine_0, "delle macchine (machine 0)", record['machines']):
         not_passed = True
-        record['machines']['check_timestamp'] = False
 
 
     # SENSORS
@@ -247,6 +270,7 @@ def analyze(start_time_input,end_time_input,plant):
     datetimes_sensors = []
 
     n_values_sensor = 0
+    oor_sensors = OutOfRange()
 
     for sensor in sensors:
 
@@ -256,17 +280,24 @@ def analyze(start_time_input,end_time_input,plant):
         lo = sensors_ranges.get("min_sensor")
         hi = sensors_ranges.get("max_sensor")
 
-        for group in (sensor.ground, sensor.roof, sensor.mon, sensor.wind):
+        for group in (sensor.ground, sensor.roof, sensor.mon):
             for value in unpack_sensors(group):
 
-                if lo is not None and value < lo:
-                    log.info(f"[{sensor.plc_time}] Valore sensore fuori range fisico: {value} (minimo ammesso {lo})")
+                if oor_sensors.check("valore sensore", value, lo, hi, sensor.plc_time):
                     not_passed = True
                     n_values_sensor += 1
-                if hi is not None and value > hi:
-                    log.info(f"[{sensor.plc_time}] Valore sensore fuori range fisico: {value} (massimo ammesso {hi})")
-                    not_passed = True
-                    n_values_sensor += 1
+
+        # wind ha forma {grandezza: valore} (es. {'mag': 3.2, 'dir': 184.0}), con range propri
+        for quantity, value in sensor.wind.items():
+
+            if oor_sensors.check(f"wind {quantity}", value,
+                                 sensors_ranges.get(f"wind_{quantity}_min"),
+                                 sensors_ranges.get(f"wind_{quantity}_max"),
+                                 sensor.plc_time):
+                not_passed = True
+                n_values_sensor += 1
+
+    oor_sensors.log_summary("sensors")
 
     record['sensors']['rows'] = len(sensors)
     record['sensors']['data_from'], record['sensors']['data_to'] = (sensors[0].plc_time.isoformat(), sensors[-1].plc_time.isoformat()) if sensors else (None, None)
@@ -285,7 +316,12 @@ def analyze(start_time_input,end_time_input,plant):
     for value, count in zip(gaps_count_values.values, gaps_count_values.counts):
         log.info(f"Gap counter sensori = {value}: {count} occorrenze")
 
-    if not np.all(gaps_counter_sensor == 1):
+    if len(gaps_counter_sensor) == 0:
+        log.info(f"Dati insufficienti per il controllo del counter dei sensori ({len(sensors)} righe). "
+                 f"Controllo NON superato ❌")
+        not_passed = True
+        record['sensors']['check_counter'] = False
+    elif not np.all(gaps_counter_sensor == 1):
         log.info("Rilevati buchi nel counter dei sensori. Controllo NON superato \u274c")
         for i, gap in enumerate(gaps_counter_sensor):
             if gap != 1:
@@ -298,59 +334,9 @@ def analyze(start_time_input,end_time_input,plant):
         log.info("Nessun buco nel counter dei sensori. Controllo superato \u2705")
         record['sensors']['check_counter'] = True
 
-    # fs th VS fs reale (timestamps)
-    out_sensor = False
-
-    gaps_time_sensor = np.array([d.total_seconds() for d in np.diff(datetimes_sensors)])
-
-    ideal_count_sensor = round((datetimes_sensors[-1] - datetimes_sensors[0]).total_seconds()*FS)
-
-    gaps_count_values = np.unique_counts(np.round(gaps_time_sensor, 6))
-
-    record['sensors']['time_gaps_ms'] = counts_to_dict(
-        gaps_count_values.values, gaps_count_values.counts, fmt=lambda v: f"{v*1000:.3f}"
-    )
-
-    for value, count in zip(gaps_count_values.values, gaps_count_values.counts):
-        log.info(f"Gap temporale sensori di {value * 1000:.3f} ms: {count} occorrenze")
-
-    for i, gap in enumerate(gaps_time_sensor):
-        if abs(gap - 1/FS) > 1e-6:
-            log.info(f"[{datetimes_sensors[i+1]}] Gap temporale sensori anomalo: {gap*1000:.3f} ms "
-                     f"(atteso {1000/FS:.3f} ms)")
-
-    if np.allclose(gaps_time_sensor, 1/FS, atol=1e-6):
-        log.info("Timestamp dei sensori perfettamente regolari. Controllo superato \u2705")
-        out_sensor = True
-
-    media_hz_sensor = 1/np.mean(gaps_time_sensor)
-
-    record['sensors']['media_hz'] = float(media_hz_sensor)
-    record['sensors']['n_timestamps'] = len(gaps_time_sensor)
-    record['sensors']['n_timestamps_expected'] = ideal_count_sensor
-    record['sensors']['check_timestamp'] = out_sensor
-
-    if len(gaps_time_sensor) == ideal_count_sensor and not out_sensor:
-
-        if abs(media_hz_sensor - FS) < FS_TOLERANCE:
-
-            log.info(f"Frequenza di campionamento media sensori: {media_hz_sensor:.4f} Hz, numero di timestamp corretto. "
-                     f"Controllo superato: {FS-FS_TOLERANCE} < {media_hz_sensor:.4f} < {FS+FS_TOLERANCE} \u2705")
-            record['sensors']['check_timestamp'] = True
-
-        else:
-
-            log.info(f"Frequenza di campionamento media sensori fuori tolleranza: {media_hz_sensor:.4f} Hz "
-                     f"(attesa {FS} \u00b1 {FS_TOLERANCE} Hz). Controllo NON superato \u274c")
-            not_passed = True
-            record['sensors']['check_timestamp'] = False
-
-    elif not out_sensor:
-
-        log.info(f"Numero di timestamp sensori non corretto: {len(gaps_time_sensor)} rilevati, "
-                 f"{ideal_count_sensor} attesi. Controllo NON superato \u274c")
+    # timestamps
+    if not check_timestamps(datetimes_sensors, "dei sensori", record['sensors']):
         not_passed = True
-        record['sensors']['check_timestamp'] = False
 
 
     # BATTERIES
@@ -361,6 +347,7 @@ def analyze(start_time_input,end_time_input,plant):
 
     n_values_batt = 0
     not_passed_batt = False
+    oor_batt = OutOfRange()
 
     for b in batteries:
 
@@ -374,18 +361,11 @@ def analyze(start_time_input,end_time_input,plant):
 
             for value in array:
 
-                if not isinstance(value, (int, float)) or isinstance(value, bool):
-                    continue
-
-                if lo is not None and value < lo:
-                    log.info(f"[{b.plc_time}] Valore batteria fuori range fisico: {field} = {value} (minimo ammesso {lo})")
+                if oor_batt.check(f"machine {b.machine} string {b.string} {field}", value, lo, hi, b.plc_time):
                     not_passed_batt = True
                     n_values_batt += 1
 
-                if hi is not None and value > hi:
-                    log.info(f"[{b.plc_time}] Valore batteria fuori range fisico: {field} = {value} (massimo ammesso {hi})")
-                    not_passed_batt = True
-                    n_values_batt += 1
+    oor_batt.log_summary("batteries")
 
     if n_values_batt == 0:
         log.info("Tutti i valori delle batterie nei range fisici. Controllo superato \u2705")
@@ -398,28 +378,14 @@ def analyze(start_time_input,end_time_input,plant):
         'data_to': max(b.plc_time for b in batteries).isoformat() if batteries else None,
         'check_ranges': (n_values_batt == 0),
         'n_values_oor': n_values_batt,
-        'status': "fail" if not_passed_batt else "ok",
+        'status': not not_passed_batt,
     }
 
 
-    # WARNINGS AND ERRORS
-
-    record['warnings'] = []
-    record['errors'] = []
-
-    for warning in warnings:
-
-        record['warnings'].append(warning.__dict__)
-
-    for error in errors:
-
-        record['errors'].append(error.__dict__)
-
-
     # scrittura record
-    record['status'] = "fail" if (not_passed or not_passed_batt) else "ok"
+    record['status'] = not (not_passed or not_passed_batt)
 
     append_jsonl(os.path.join(path("output_dir"), CONFIG["paths"]["jsonl_filename"].format(plant=plant)), record)
 
-    log.info(f"Esito complessivo del run: {record['status'].upper()}")
-    log.info(f"Esito batterie: {record['batteries']['status'].upper()}")
+    log.info(f"Esito complessivo del run: {'OK' if record['status'] else 'FAIL'}")
+    log.info(f"Esito batterie: {'OK' if record['batteries']['status'] else 'FAIL'}")

@@ -35,7 +35,10 @@
   "sensors": {
 
     "min_sensor": -20,
-    "max_sensor": 20
+    "max_sensor": 20,
+
+    "wind_mag_min": 0,      "wind_mag_max": 60,
+    "wind_dir_min": 0,      "wind_dir_max": 360
 
   },
 
